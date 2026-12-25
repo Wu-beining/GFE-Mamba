@@ -1,0 +1,33 @@
+seed: 42
+workers: 4
+lr: 0.0001
+fp16: true
+
+model:
+  img_sz: [160, 160, 96]
+  f_maps: [64, 128, 256]
+  dim: 512
+  heads: 8
+  patch: 4
+
+pretrain:
+  manifest: data/pairs.csv
+  output: runs/pretrain
+  batch: 2
+  epochs: 200
+  vgg_layer: 18
+  slice_batch: 8
+  adversarial: 1.0
+  perceptual: 1.0
+
+classification:
+  manifest: data/progression.csv
+  output: runs/classification
+  window: 1year
+  mode: cv
+  batch: 8
+  eval_batch: 8
+  epochs: 100
+  threshold: 0.5
+  categorical: [PTGENDER, APOE4]
+  numerical: [AGE, MMSE, CDRSB, ADAS11, ADAS13]

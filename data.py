@@ -1,0 +1,176 @@
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import torch
+from monai.transforms import Compose, LoadImage, Resize, ScaleIntensity
+from sklearn.model_selection import StratifiedGroupKFold
+from torch.utils.data import Dataset
+
+WINDOWS = {"1year": (150, 365), "3year": (730, 1095)}
+RESERVED = {
+    "PTID",
+    "RID",
+    "LABEL",
+    "DX",
+    "DXCHANGE",
+    "EXAMDATE",
+    "MRI",
+    "PET",
+    "SPLIT",
+    "FDG",
+    "AV45",
+    "PIB",
+    "DATE_DIFF",
+    "INDEX_DX",
+    "FOLLOWUP_DX",
+    "FOLLOWUP_DATE",
+    "RECORD_ID",
+}
+
+
+def manifest(path, paired=False):
+    path = Path(path)
+    df = pd.read_csv(path, dtype={"PTID": str}, skipinitialspace=True)
+    cols = ["MRI", "PET"] if paired else ["MRI"]
+    keys = ["PTID", *cols]
+    if df.empty or df[keys].isna().any().any():
+        raise ValueError("Empty dataset or missing scan identifiers")
+    df["PTID"] = df.PTID.str.strip()
+    if df.PTID.eq("").any():
+        raise ValueError("Empty participant ID")
+    for col in cols:
+        df[col] = df[col].map(lambda name: str((path.parent / str(name)).resolve()))
+        if df.groupby(col).PTID.nunique().max() > 1:
+            raise ValueError("A scan maps to multiple participants")
+    if paired:
+        dates = ["MRI_DATE", "PET_DATE"]
+        if any(k in df for k in dates):
+            days = (pd.to_datetime(df.MRI_DATE) - pd.to_datetime(df.PET_DATE)).abs()
+            if days.isna().any() or (days > pd.Timedelta(days=10)).any():
+                raise ValueError("MRI and PET must be acquired within ten days")
+        if df.duplicated(cols).any():
+            raise ValueError("Duplicate pair")
+    df["record_id"] = np.arange(len(df))
+    return df
+
+
+def progression(path, window, categorical, numerical):
+    fields = categorical + numerical
+    if len(set(fields)) != len(fields) or any(k.upper() in RESERVED for k in fields):
+        raise ValueError("Invalid predictor list")
+    df = manifest(path)
+    if "INDEX_DX" in df:
+        df = df[df.INDEX_DX == "MCI"].copy()
+    if "FOLLOWUP_DX" in df:
+        df = df[df.FOLLOWUP_DX.isin(["MCI", "AD"])].copy()
+        labels = df.FOLLOWUP_DX.eq("AD").astype(int)
+        if "LABEL" in df and not (df.LABEL == labels).all():
+            raise ValueError("Follow-up diagnosis and label disagree")
+        df["LABEL"] = labels
+    if "FOLLOWUP_DATE" in df:
+        days = (pd.to_datetime(df.FOLLOWUP_DATE) - pd.to_datetime(df.EXAMDATE)).dt.days
+        if "date_diff" in df and not (df.date_diff == days).all():
+            raise ValueError("Inconsistent interval")
+        df["date_diff"] = days
+    df["date_diff"] = pd.to_numeric(df.date_diff, errors="raise")
+    df = df[df.date_diff.between(*WINDOWS[window])].copy()
+    for field in numerical:
+        df[field] = pd.to_numeric(df[field], errors="coerce")
+    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=fields + ["LABEL"])
+    if df.empty or not df.LABEL.isin([0, 1]).all():
+        raise ValueError("Expected binary LABEL values in the selected window")
+    if df.duplicated(["PTID", "MRI", "date_diff"]).any():
+        raise ValueError("Duplicate prediction record")
+    return df.reset_index(drop=True)
+
+
+def separate(train, val):
+    if train.empty or val.empty or set(train.PTID) & set(val.PTID):
+        raise ValueError("Partitions are empty or share participants")
+    if set(train.MRI) & set(val.MRI):
+        raise ValueError("Partitions share MRI scans")
+
+
+def holdout(df, evaluation):
+    if not df.split.isin(["train", evaluation]).all():
+        raise ValueError(f"Expected train and {evaluation} rows")
+    train, val = df[df.split == "train"], df[df.split == evaluation]
+    separate(train, val)
+    return train, val
+
+
+def partitions(df, mode, seed):
+    if mode == "holdout":
+        pairs = [holdout(df, "test")]
+    elif mode == "cv":
+        if df.PTID.nunique() < 7:
+            raise ValueError("Seven folds require at least seven participants")
+        splitter = StratifiedGroupKFold(n_splits=7, shuffle=True, random_state=seed)
+        pairs = [
+            (df.iloc[a], df.iloc[b]) for a, b in splitter.split(df, df.LABEL, df.PTID)
+        ]
+    else:
+        raise ValueError(mode)
+    for train, val in pairs:
+        separate(train, val)
+        if min(train.LABEL.nunique(), val.LABEL.nunique()) < 2:
+            raise ValueError("Both classes must occur in each partition")
+    return pairs
+
+
+class ClinicalData:
+    def __init__(self, train, categorical, numerical):
+        self.levels = {
+            c: sorted(train[c].astype(str).unique().tolist()) for c in categorical
+        }
+        self.sizes = [len(v) + 1 for v in self.levels.values()]
+        self.columns = numerical + ["date_diff"]
+        stats = train[self.columns].astype(float)
+        self.mean = stats.mean().to_numpy()
+        self.scale = stats.std(ddof=0).replace(0, 1).to_numpy()
+
+    def transform(self, frame, evaluation):
+        cat = np.empty((len(frame), len(self.levels)), dtype=np.int64)
+        for i, (name, levels) in enumerate(self.levels.items()):
+            cat[:, i] = (
+                pd.Categorical(frame[name].astype(str), categories=levels).codes + 1
+            )
+        num = frame[self.columns].to_numpy(dtype=float, copy=True)
+        if evaluation:
+            num[:, -1] = self.mean[-1]
+        return torch.from_numpy(cat), torch.tensor(
+            (num - self.mean) / self.scale, dtype=torch.float32
+        )
+
+
+class Volumes(Dataset):
+    def __init__(self, df, size, clinical=None, evaluation=False, tabular_only=False):
+        self.rows = df.to_dict("records")
+        self.paired = clinical is None
+        self.tabular_only = tabular_only
+        if not self.paired:
+            self.cat, self.num = clinical.transform(df, evaluation)
+        self.load = Compose(
+            [
+                LoadImage(image_only=True, ensure_channel_first=True),
+                Resize(size, mode="trilinear", align_corners=False),
+                ScaleIntensity(),
+            ]
+        )
+
+    def __len__(self):
+        return len(self.rows)
+
+    def image(self, path):
+        t = self.load(path).as_tensor().float()
+        if t.shape[0] != 1 or not torch.isfinite(t).all():
+            raise ValueError("Expected a finite single-channel volume")
+        return t
+
+    def __getitem__(self, i):
+        row = self.rows[i]
+        mri = torch.empty(0) if self.tabular_only else self.image(row["MRI"])
+        if self.paired:
+            return mri, self.image(row["PET"])
+        return mri, self.cat[i], self.num[i], int(row["LABEL"]), row["record_id"]
