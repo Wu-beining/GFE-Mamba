@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -29,11 +30,36 @@ RESERVED = {
 }
 
 
+def require_columns(df, fields):
+    missing = sorted(set(fields) - set(df.columns))
+    if missing:
+        raise ValueError("Missing columns: " + ", ".join(missing))
+
+
+def dates(df, column):
+    values = df[column].astype("string").str.strip()
+    if (
+        not values.str.fullmatch(r"([0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})")
+        .fillna(False)
+        .all()
+    ):
+        raise ValueError(f"Expected YYYY-MM-DD or YYYYMMDD in {column}")
+    return pd.to_datetime(values.str.replace("-", "", regex=False), format="%Y%m%d")
+
+
+def manifest_digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
 def manifest(path, paired=False):
     path = Path(path)
-    df = pd.read_csv(path, dtype={"PTID": str}, skipinitialspace=True)
+    date_cols = ["MRI_DATE", "PET_DATE", "EXAMDATE", "FOLLOWUP_DATE"]
+    df = pd.read_csv(
+        path, dtype=dict.fromkeys(["PTID", *date_cols], str), skipinitialspace=True
+    )
     cols = ["MRI", "PET"] if paired else ["MRI"]
     keys = ["PTID", *cols]
+    require_columns(df, keys)
     if df.empty or df[keys].isna().any().any():
         raise ValueError("Empty dataset or missing scan identifiers")
     df["PTID"] = df.PTID.str.strip()
@@ -44,10 +70,12 @@ def manifest(path, paired=False):
         if df.groupby(col).PTID.nunique().max() > 1:
             raise ValueError("A scan maps to multiple participants")
     if paired:
-        dates = ["MRI_DATE", "PET_DATE"]
-        if any(k in df for k in dates):
-            days = (pd.to_datetime(df.MRI_DATE) - pd.to_datetime(df.PET_DATE)).abs()
-            if days.isna().any() or (days > pd.Timedelta(days=10)).any():
+        if set(df.MRI).intersection(df.PET):
+            raise ValueError("MRI and PET paths must be distinct")
+        if "MRI_DATE" in df or "PET_DATE" in df:
+            require_columns(df, ["MRI_DATE", "PET_DATE"])
+            days = (dates(df, "MRI_DATE") - dates(df, "PET_DATE")).abs().dt.days
+            if (days > 10).any():
                 raise ValueError("MRI and PET must be acquired within ten days")
         if df.duplicated(cols).any():
             raise ValueError("Duplicate pair")
@@ -60,6 +88,11 @@ def progression(path, window, categorical, numerical):
     if len(set(fields)) != len(fields) or any(k.upper() in RESERVED for k in fields):
         raise ValueError("Invalid predictor list")
     df = manifest(path)
+    require_columns(df, fields)
+    if "FOLLOWUP_DX" not in df:
+        require_columns(df, ["LABEL"])
+    if "FOLLOWUP_DATE" not in df:
+        require_columns(df, ["date_diff"])
     if "INDEX_DX" in df:
         df = df[df.INDEX_DX == "MCI"].copy()
     if "FOLLOWUP_DX" in df:
@@ -69,7 +102,8 @@ def progression(path, window, categorical, numerical):
             raise ValueError("Follow-up diagnosis and label disagree")
         df["LABEL"] = labels
     if "FOLLOWUP_DATE" in df:
-        days = (pd.to_datetime(df.FOLLOWUP_DATE) - pd.to_datetime(df.EXAMDATE)).dt.days
+        require_columns(df, ["EXAMDATE"])
+        days = (dates(df, "FOLLOWUP_DATE") - dates(df, "EXAMDATE")).dt.days
         if "date_diff" in df and not (df.date_diff == days).all():
             raise ValueError("Inconsistent interval")
         df["date_diff"] = days
@@ -82,6 +116,8 @@ def progression(path, window, categorical, numerical):
         raise ValueError("Expected binary LABEL values in the selected window")
     if df.duplicated(["PTID", "MRI", "date_diff"]).any():
         raise ValueError("Duplicate prediction record")
+    if (df.groupby(["PTID", "MRI"]).LABEL.nunique() > 1).any():
+        raise ValueError("Conflicting labels for one index MRI in the same window")
     return df.reset_index(drop=True)
 
 
@@ -93,6 +129,7 @@ def separate(train, val):
 
 
 def holdout(df, evaluation):
+    require_columns(df, ["split"])
     if not df.split.isin(["train", evaluation]).all():
         raise ValueError(f"Expected train and {evaluation} rows")
     train, val = df[df.split == "train"], df[df.split == evaluation]

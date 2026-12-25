@@ -4,7 +4,7 @@ from pathlib import Path
 import pandas as pd
 import torch
 
-from data import Volumes, holdout, manifest
+from data import Volumes, holdout, manifest, manifest_digest
 from evaluation import image_metrics
 from models import (
     Discriminator,
@@ -41,6 +41,7 @@ def train(cfg, residual=False):
     conf = cfg["pretrain"]
     out = Path(conf["output"]) / ("residual" if residual else "vit")
     out.mkdir(exist_ok=True, parents=True)
+    digest = manifest_digest(conf["manifest"])
     df = manifest(conf["manifest"], paired=True)
     training, valid = holdout(df, "val")
     size = options["img_sz"]
@@ -79,6 +80,7 @@ def train(cfg, residual=False):
                 {
                     "model": state(generator),
                     "options": options,
+                    "manifest_sha256": digest,
                     "participants": participant_keys(df),
                     "validation": participant_keys(valid),
                     "epoch": epoch,

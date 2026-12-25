@@ -12,8 +12,9 @@ import pandas as pd
 import torch
 from torch import nn
 
+from check_data import check
 from classify_mamba import run
-from data import ClinicalData, holdout, progression
+from data import ClinicalData, holdout, manifest, progression
 from evaluate_pet import pairwise
 from evaluation import scores
 from main_gan_vit import train
@@ -94,6 +95,33 @@ class Pipeline(unittest.TestCase):
             for w, days in [("1year", [150, 365]), ("3year", [730, 1095])]:
                 self.assertEqual(progression(path, w, [], []).date_diff.tolist(), days)
 
+    def test_acquisition_dates(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "pairs.csv"
+            for value in ["20200111", "2020-01-11"]:
+                path.write_text(
+                    f"PTID,MRI,PET,MRI_DATE,PET_DATE\na,m,p,20200101,{value}\n"
+                )
+                self.assertEqual(len(manifest(path, paired=True)), 1)
+            path.write_text("PTID,MRI,PET,MRI_DATE,PET_DATE\na,m,p,20200101,20200112\n")
+            with self.assertRaisesRegex(ValueError, "ten days"):
+                manifest(path, paired=True)
+            path.write_text("PTID,MRI,PET,MRI_DATE\na,m,p,20200101\n")
+            with self.assertRaisesRegex(ValueError, "PET_DATE"):
+                manifest(path, paired=True)
+
+    def test_followup_dates(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "progression.csv"
+            path.write_text(
+                "PTID,MRI,EXAMDATE,FOLLOWUP_DATE,FOLLOWUP_DX\na,m,20200101,20200701,AD\n"
+            )
+            row = progression(path, "1year", [], []).iloc[0]
+            self.assertEqual((row.date_diff, row.LABEL), (182, 1))
+            path.write_text("PTID,MRI,date_diff,LABEL\na,m,180,1\na,m,240,0\n")
+            with self.assertRaisesRegex(ValueError, "Conflicting"):
+                progression(path, "1year", [], [])
+
     def test_metrics(self):
         result = scores([0, 1, 1, 1], [0.1, 0.3, 0.7, 0.8])
         self.assertEqual(result["precision"], 1.0)
@@ -151,10 +179,14 @@ class Pipeline(unittest.TestCase):
             pairs.to_csv(first["manifest"], index=False)
             train(cfg)
             self.assertEqual(pairwise(cfg)["ssim"].shape, (2, 2))
+            pairs.iloc[::-1].to_csv(first["manifest"], index=False)
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                pairwise(cfg)
+            pairs.to_csv(first["manifest"], index=False)
             records = []
             for i in range(7):
-                name = image(i + 20)
                 for label in range(2):
+                    name = image(i * 2 + 20 + label)
                     records.append(
                         {
                             "PTID": f"p{i}",
@@ -170,6 +202,7 @@ class Pipeline(unittest.TestCase):
             frame.to_csv(second["manifest"], index=False)
             for mode, count in [("cv", 7), ("holdout", 1)]:
                 second["mode"] = mode
+                check(cfg)
                 result = run(cfg)
                 self.assertEqual(result, run(cfg, evaluate=True))
                 output = root / "1year" / mode / "full"
@@ -184,6 +217,18 @@ class Pipeline(unittest.TestCase):
                 nib.load(output / "gradcam_1" / "0.nii.gz").shape,
                 tuple(SMALL["img_sz"]),
             )
+            pet_path = root / pairs.PET.iloc[0]
+            nib.save(
+                nib.Nifti1Image(np.zeros(SMALL["img_sz"]), np.diag([2, 1, 1, 1])),
+                pet_path,
+            )
+            with self.assertRaisesRegex(ValueError, "grids differ"):
+                check(cfg)
+            changed = frame.copy()
+            changed.loc[changed.split == "test", "LABEL"] = [1, 0]
+            changed.to_csv(second["manifest"], index=False)
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                run(cfg, evaluate=True)
             frame.loc[frame.PTID == "p0", "PTID"] = "0"
             frame.to_csv(second["manifest"], index=False)
             with self.assertRaisesRegex(ValueError, "overlap"):

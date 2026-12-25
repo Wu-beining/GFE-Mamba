@@ -7,7 +7,14 @@ import pandas as pd
 import torch
 from torch.nn.functional import cross_entropy
 
-from data import WINDOWS, ClinicalData, Volumes, partitions, progression
+from data import (
+    WINDOWS,
+    ClinicalData,
+    Volumes,
+    manifest_digest,
+    partitions,
+    progression,
+)
 from evaluation import report
 from models import VARIANTS, Classifier, Generator
 from runtime import (
@@ -123,6 +130,7 @@ def run(cfg, variant="full", evaluate=False, gradcam=None):
     conf = cfg["classification"]
     window, mode = conf["window"], conf["mode"]
     categorical, numerical = conf["categorical"], conf["numerical"]
+    manifest_hash = manifest_digest(conf["manifest"])
     frame = progression(conf["manifest"], window, categorical, numerical)
     splits = partitions(frame, mode, cfg["seed"])
     generator, digest = pretrained(cfg, variant, frame)
@@ -158,6 +166,10 @@ def run(cfg, variant="full", evaluate=False, gradcam=None):
         }
         if evaluate:
             saved = torch.load(path, map_location="cpu", weights_only=True)
+            if "manifest_sha256" in saved and saved["manifest_sha256"] != manifest_hash:
+                raise ValueError(
+                    "Classification manifest differs from the training checkpoint"
+                )
             if saved["metadata"] != metadata:
                 raise ValueError("Checkpoint, split or preprocessing mismatch")
             weights = saved["model"]
@@ -188,6 +200,7 @@ def run(cfg, variant="full", evaluate=False, gradcam=None):
             torch.save(
                 {
                     "metadata": metadata,
+                    "manifest_sha256": manifest_hash,
                     "model": {
                         k: v
                         for k, v in state(model).items()

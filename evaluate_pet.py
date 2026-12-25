@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from data import Volumes, holdout, manifest
+from data import Volumes, holdout, manifest, manifest_digest
 from evaluation import image_metrics
 from models import Generator
 from runtime import configure, device, parallel, participant_keys
@@ -17,6 +17,10 @@ def pairwise(cfg, residual=False):
     conf = cfg["pretrain"]
     out = Path(conf["output"]) / ("residual" if residual else "vit")
     checkpoint = torch.load(out / "generator.pt", map_location="cpu", weights_only=True)
+    if "manifest_sha256" in checkpoint and checkpoint[
+        "manifest_sha256"
+    ] != manifest_digest(conf["manifest"]):
+        raise ValueError("MRI-PET manifest differs from the training checkpoint")
     model = Generator(**checkpoint["options"])
     model.load_state_dict(checkpoint["model"])
     model = parallel(model).eval()
