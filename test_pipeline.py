@@ -87,13 +87,48 @@ class Pipeline(unittest.TestCase):
             pd.DataFrame(
                 {
                     "PTID": "a",
-                    "MRI": "a.nii",
+                    "MRI": ["a.nii", "b.nii", "c.nii", "d.nii"] * 2,
                     "FOLLOWUP_DX": "AD",
                     "date_diff": [149, 150, 365, 366, 729, 730, 1095, 1096],
                 }
             ).to_csv(path, index=False)
             for w, days in [("1year", [150, 365]), ("3year", [730, 1095])]:
                 self.assertEqual(progression(path, w, [], []).date_diff.tolist(), days)
+
+    def test_last_followup_per_mri_and_window(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "records.csv"
+            path.write_text(
+                "PTID,MRI,date_diff,LABEL,AGE,Years_bl\n"
+                "a,m,1050,1,70,2.5\n"
+                "a,m,750,1,70,2.5\n"
+                "a,m,900,1,70,2.5\n"
+                "a,m,1100,0,70,2.5\n"
+                "a,m,180,1,70,2.5\n"
+                "a,m,240,0,70,2.5\n"
+                "a,n,220,1,71,3.5\n"
+            )
+            three = progression(path, "3year", [], ["AGE"])
+            self.assertEqual(three.date_diff.tolist(), [1050])
+            self.assertEqual(three.AGE.tolist(), [70])
+            one = progression(path, "1year", [], ["AGE"])
+            self.assertEqual(one.date_diff.tolist(), [240, 220])
+            self.assertEqual(one.LABEL.tolist(), [0, 1])
+            self.assertEqual(one.record_id.tolist(), [5, 6])
+
+    def test_no_fallback_to_earlier_diagnosis(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "records.csv"
+            path.write_text(
+                "PTID,MRI,EXAMDATE,FOLLOWUP_DATE,FOLLOWUP_DX\n"
+                "a,m,20200101,20200701,AD\n"
+                "a,m,20200101,20201101,CN\n"
+                "b,n,20200101,20201101,AD\n"
+                "b,n,20200101,20200701,MCI\n"
+            )
+            selected = progression(path, "1year", [], [])
+            self.assertEqual(selected.PTID.tolist(), ["b"])
+            self.assertEqual(selected.LABEL.tolist(), [1])
 
     def test_acquisition_dates(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -118,8 +153,8 @@ class Pipeline(unittest.TestCase):
             )
             row = progression(path, "1year", [], []).iloc[0]
             self.assertEqual((row.date_diff, row.LABEL), (182, 1))
-            path.write_text("PTID,MRI,date_diff,LABEL\na,m,180,1\na,m,240,0\n")
-            with self.assertRaisesRegex(ValueError, "Conflicting"):
+            path.write_text("PTID,MRI,date_diff,LABEL\na,m,240,1\na,m,240,0\n")
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
                 progression(path, "1year", [], [])
 
     def test_metrics(self):

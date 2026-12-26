@@ -95,12 +95,6 @@ def progression(path, window, categorical, numerical):
         require_columns(df, ["date_diff"])
     if "INDEX_DX" in df:
         df = df[df.INDEX_DX == "MCI"].copy()
-    if "FOLLOWUP_DX" in df:
-        df = df[df.FOLLOWUP_DX.isin(["MCI", "AD"])].copy()
-        labels = df.FOLLOWUP_DX.eq("AD").astype(int)
-        if "LABEL" in df and not (df.LABEL == labels).all():
-            raise ValueError("Follow-up diagnosis and label disagree")
-        df["LABEL"] = labels
     if "FOLLOWUP_DATE" in df:
         require_columns(df, ["EXAMDATE"])
         days = (dates(df, "FOLLOWUP_DATE") - dates(df, "EXAMDATE")).dt.days
@@ -109,15 +103,25 @@ def progression(path, window, categorical, numerical):
         df["date_diff"] = days
     df["date_diff"] = pd.to_numeric(df.date_diff, errors="raise")
     df = df[df.date_diff.between(*WINDOWS[window])].copy()
+
+    # Select the last visit before checking eligibility so we never fall back
+    # to an earlier diagnosis when the last visit is excluded.
+    index_mri = ["PTID", "MRI"]
+    latest = df.groupby(index_mri)["date_diff"].transform("max")
+    df = df[df.date_diff == latest].copy()
+    if df.duplicated(index_mri).any():
+        raise ValueError("Duplicate prediction record at the last follow-up")
+    if "FOLLOWUP_DX" in df:
+        df = df[df.FOLLOWUP_DX.isin(["MCI", "AD"])].copy()
+        labels = df.FOLLOWUP_DX.eq("AD").astype(int)
+        if "LABEL" in df and not (df.LABEL == labels).all():
+            raise ValueError("Follow-up diagnosis and label disagree")
+        df["LABEL"] = labels
     for field in numerical:
         df[field] = pd.to_numeric(df[field], errors="coerce")
     df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=fields + ["LABEL"])
     if df.empty or not df.LABEL.isin([0, 1]).all():
         raise ValueError("Expected binary LABEL values in the selected window")
-    if df.duplicated(["PTID", "MRI", "date_diff"]).any():
-        raise ValueError("Duplicate prediction record")
-    if (df.groupby(["PTID", "MRI"]).LABEL.nunique() > 1).any():
-        raise ValueError("Conflicting labels for one index MRI in the same window")
     return df.reset_index(drop=True)
 
 
